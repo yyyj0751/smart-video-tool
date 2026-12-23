@@ -1,8 +1,10 @@
 """
-多主题幻灯片绘制与短视频合成引擎 (Slide & Video Rendering Engine)
-采用策略配置实现多套视觉主题与横竖屏自适应排版（16:9 横屏演示 / 9:16 竖屏短视频），
-基于 Pillow 进行高清抗锯齿卡片、毛玻璃背景填充配图与动态逐句字幕绘制，
-再通过 MoviePy 合成配音与淡入淡出转场输出标准 H.264 MP4 视频。
+多主题动态幻灯片绘制与短视频合成引擎 (Dynamic Slide & Video Rendering Engine - v2.0)
+升级特性：
+1. 四套高颜值视觉主题（科技深蓝 / 极光暗夜绿 / 简约学术白 / 活力暖橙）及横竖屏自适应；
+2. 动态渐进式要点弹出与当前讲解项发光高亮（随语音进度逐条点亮，告别死板静态画面）；
+3. 配图递进推近镜头感（Step-Zoom 聚焦）与毛玻璃无黑边自适应衬底；
+4. 支持人声解说与环境轻音乐 (Ambient BGM) 双轨混音合成 H.264 MP4。
 """
 
 from datetime import datetime
@@ -12,51 +14,71 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-from tts_service import export_srt_file, synthesize_scene_audio
+from tts_service import (
+    export_srt_file,
+    generate_ambient_bgm_wav,
+    synthesize_scene_audio,
+)
 
 # 视觉主题策略配置表
 THEMES: Dict[str, Dict[str, Any]] = {
     "tech_blue": {
-        "label": "科技深蓝（发布会/理工汇报推荐）",
-        "bg_top": (13, 23, 48),
-        "bg_bottom": (25, 45, 88),
-        "card_bg": (24, 38, 72, 235),
-        "card_border": (62, 104, 178),
+        "label": "🌌 科技深蓝（发布会/理工汇报推荐）",
+        "bg_top": (11, 20, 44),
+        "bg_bottom": (24, 46, 92),
+        "card_bg": (22, 36, 70, 238),
+        "card_border": (64, 110, 190),
         "accent": (56, 189, 248),
-        "accent_soft": (30, 68, 122),
+        "accent_soft": (30, 66, 122),
+        "highlight_bg": (32, 72, 132, 220),
         "title_color": (248, 250, 252),
-        "text_color": (218, 228, 242),
+        "text_color": (222, 232, 245),
         "muted_color": (148, 163, 184),
-        "badge_text": (11, 21, 40),
+        "badge_text": (10, 20, 38),
+    },
+    "cyber_emerald": {
+        "label": "🟢 极光暗夜绿（AI 前沿/硬核极客风）",
+        "bg_top": (9, 24, 29),
+        "bg_bottom": (16, 48, 54),
+        "card_bg": (17, 38, 44, 238),
+        "card_border": (45, 135, 125),
+        "accent": (52, 211, 153),
+        "accent_soft": (22, 78, 72),
+        "highlight_bg": (24, 88, 80, 220),
+        "title_color": (240, 253, 244),
+        "text_color": (209, 250, 229),
+        "muted_color": (134, 179, 168),
+        "badge_text": (6, 28, 24),
     },
     "clean_light": {
-        "label": "简约学术白（答辩/科普通用）",
+        "label": "📘 简约学术白（课程答辩/通用科普）",
         "bg_top": (241, 245, 249),
-        "bg_bottom": (223, 232, 244),
+        "bg_bottom": (221, 231, 245),
         "card_bg": (255, 255, 255, 248),
-        "card_border": (203, 213, 225),
+        "card_border": (198, 210, 226),
         "accent": (79, 70, 229),
         "accent_soft": (224, 231, 255),
+        "highlight_bg": (232, 237, 255, 245),
         "title_color": (15, 23, 42),
         "text_color": (51, 65, 85),
         "muted_color": (100, 116, 139),
         "badge_text": (255, 255, 255),
     },
     "warm_coral": {
-        "label": "活力暖橙（新媒体/短视频风）",
+        "label": "🧡 活力暖橙（新媒体/种草短视频）",
         "bg_top": (255, 247, 237),
-        "bg_bottom": (254, 228, 214),
+        "bg_bottom": (254, 226, 210),
         "card_bg": (255, 255, 255, 246),
-        "card_border": (253, 186, 140),
+        "card_border": (251, 182, 134),
         "accent": (234, 88, 12),
         "accent_soft": (255, 237, 213),
+        "highlight_bg": (255, 239, 220, 245),
         "title_color": (41, 24, 16),
         "text_color": (87, 56, 40),
         "muted_color": (154, 110, 86),
         "badge_text": (255, 255, 255),
     },
 }
-
 
 _LINUX_FONT_CACHE: Dict[bool, Optional[str]] = {}
 
@@ -71,14 +93,20 @@ def _find_linux_cjk_font(bold: bool = False) -> Optional[str]:
         return None
 
     kw = "Bold" if bold else "Regular"
-    all_fonts = list(font_root.rglob("*.ttc")) + list(font_root.rglob("*.ttf")) + list(font_root.rglob("*.otf"))
-    # 优先匹配 NotoSansCJK 对应字重
+    all_fonts = (
+        list(font_root.rglob("*.ttc"))
+        + list(font_root.rglob("*.ttf"))
+        + list(font_root.rglob("*.otf"))
+    )
     for f in all_fonts:
         if ("CJK" in f.name or "NotoSansSC" in f.name) and kw.lower() in f.name.lower():
             _LINUX_FONT_CACHE[bold] = str(f)
             return str(f)
     for f in all_fonts:
-        if any(tag in f.name.lower() for tag in ("cjk", "noto", "wqy", "droid", "zenhei", "microhei")):
+        if any(
+            tag in f.name.lower()
+            for tag in ("cjk", "noto", "wqy", "droid", "zenhei", "microhei")
+        ):
             _LINUX_FONT_CACHE[bold] = str(f)
             return str(f)
     _LINUX_FONT_CACHE[bold] = None
@@ -129,7 +157,7 @@ def _wrap_text_by_pixel(
     max_width: int,
     max_lines: int = 3,
 ) -> List[str]:
-    """按像素宽度精准自动折行（兼容中英文混排）"""
+    """按像素宽度精准自动折行"""
     lines: List[str] = []
     current = ""
     for ch in text.strip():
@@ -157,23 +185,44 @@ def _wrap_text_by_pixel(
 
 
 def _create_gradient_background(
-    width: int, height: int, top_rgb: Tuple[int, int, int], bot_rgb: Tuple[int, int, int]
+    width: int,
+    height: int,
+    top_rgb: Tuple[int, int, int],
+    bot_rgb: Tuple[int, int, int],
+    accent_rgb: Optional[Tuple[int, int, int]] = None,
 ) -> Image.Image:
-    """使用 NumPy 向量化快速生成平滑渐变背景"""
+    """使用 NumPy 向量化生成带柔和环境光晕的渐变背景"""
     ratios = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, None, None]
     top_arr = np.array(top_rgb, dtype=np.float32)[None, None, :]
     bot_arr = np.array(bot_rgb, dtype=np.float32)[None, None, :]
     grad = np.clip(top_arr * (1.0 - ratios) + bot_arr * ratios, 0, 255).astype(np.uint8)
     full = np.broadcast_to(grad, (height, width, 3)).copy()
-    return Image.fromarray(full, mode="RGB").convert("RGBA")
+    bg_img = Image.fromarray(full, mode="RGB").convert("RGBA")
+
+    if accent_rgb:
+        glow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        g_draw = ImageDraw.Draw(glow)
+        g_draw.ellipse(
+            (width - 360, -140, width + 140, 340),
+            fill=(accent_rgb[0], accent_rgb[1], accent_rgb[2], 24),
+        )
+        g_draw.ellipse(
+            (-160, height - 300, 300, height + 140),
+            fill=(accent_rgb[0], accent_rgb[1], accent_rgb[2], 18),
+        )
+        bg_img = Image.alpha_composite(bg_img, glow)
+    return bg_img
 
 
 def _render_fitted_image_card(
-    image_path: str, box_w: int, box_h: int, border_color: Tuple[int, int, int]
+    image_path: str,
+    box_w: int,
+    box_h: int,
+    border_color: Tuple[int, int, int],
+    zoom: float = 1.0,
 ) -> Optional[Image.Image]:
     """
-    将用户上传的任意比例配图渲染为圆角卡片：
-    底层采用高斯模糊铺满消除黑边，上层完整保留原图比例居中展示。
+    将配图渲染为圆角卡片，支持镜头递进缩放聚焦 (zoom >= 1.0)
     """
     p = Path(image_path)
     if not image_path or not p.exists():
@@ -184,7 +233,7 @@ def _render_fitted_image_card(
         return None
 
     # 1. 底层毛玻璃背景铺满
-    bg_scale = max(box_w / src.width, box_h / src.height)
+    bg_scale = max(box_w / src.width, box_h / src.height) * max(1.0, zoom)
     bg_w = max(1, int(src.width * bg_scale))
     bg_h = max(1, int(src.height * bg_scale))
     bg = src.resize((bg_w, bg_h), Image.Resampling.BILINEAR)
@@ -193,19 +242,32 @@ def _render_fitted_image_card(
     bg = bg.crop((left, top, left + box_w, top + box_h)).filter(
         ImageFilter.GaussianBlur(radius=18)
     )
-    # 稍微压暗毛玻璃层突出主体
-    dark_overlay = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 75))
+    dark_overlay = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 70))
     canvas = Image.alpha_composite(bg.convert("RGBA"), dark_overlay)
 
-    # 2. 上层原图完整等比缩放居中
-    pad = 14
-    fg_scale = min((box_w - pad * 2) / src.width, (box_h - pad * 2) / src.height)
+    # 2. 上层主体图像（带轻微镜头推进动效）
+    pad = 12
+    fg_scale = (
+        min((box_w - pad * 2) / src.width, (box_h - pad * 2) / src.height)
+        * max(1.0, min(1.12, zoom))
+    )
     fg_w = max(1, int(src.width * fg_scale))
     fg_h = max(1, int(src.height * fg_scale))
-    fg = src.resize((fg_w, fg_h), Image.Resampling.LANCZOS).convert("RGBA")
-    canvas.paste(fg, ((box_w - fg_w) // 2, (box_h - fg_h) // 2), fg)
+    fg = src.resize((fg_w, fg_h), Image.Resampling.LANCZOS)
 
-    # 3. 圆角遮罩与精致边框
+    # 若放大后超出内框则居中裁剪
+    if fg_w > box_w - pad * 2 or fg_h > box_h - pad * 2:
+         target_w = min(fg_w, box_w - pad * 2)
+         target_h = min(fg_h, box_h - pad * 2)
+         c_left = (fg_w - target_w) // 2
+         c_top = (fg_h - target_h) // 2
+         fg = fg.crop((c_left, c_top, c_left + target_w, c_top + target_h))
+         fg_w, fg_h = fg.size
+
+    fg_rgba = fg.convert("RGBA")
+    canvas.paste(fg_rgba, ((box_w - fg_w) // 2, (box_h - fg_h) // 2), fg_rgba)
+
+    # 3. 圆角遮罩与边框
     mask = Image.new("L", (box_w, box_h), 0)
     mask_draw = ImageDraw.Draw(mask)
     mask_draw.rounded_rectangle((0, 0, box_w - 1, box_h - 1), radius=20, fill=255)
@@ -225,12 +287,14 @@ def _draw_placeholder_concept_card(
     scene_idx: int,
     total_scenes: int,
     title: str,
+    bullets: List[str],
     theme: Dict[str, Any],
+    active_step: int = 0,
 ) -> None:
-    """当某页分镜未上传配图时，自动绘制几何科技感概念插画卡片，保持版面美观平衡"""
+    """当未提供外部配图时，绘制富有层次感的动态几何信息可视化卡"""
     x1, y1, x2, y2 = box
     w, h = x2 - x1, y2 - y1
-    cx, cy = x1 + w // 2, y1 + h // 2
+    cx, cy = x1 + w // 2, y1 + h // 2 - 14
 
     draw.rounded_rectangle(
         box,
@@ -239,46 +303,126 @@ def _draw_placeholder_concept_card(
         outline=theme["card_border"],
         width=2,
     )
-    # 装饰同心圆环
-    for r in (min(w, h) // 2 - 20, min(w, h) // 3, min(w, h) // 5):
+
+    # 随步骤微微变化的动态装饰波纹环
+    pulse_offset = (active_step % 4) * 6
+    for idx_r, r in enumerate((min(w, h) // 2 - 22 + pulse_offset, min(w, h) // 3 + pulse_offset // 2, min(w, h) // 5)):
         if r > 15:
             draw.ellipse(
                 (cx - r, cy - r, cx + r, cy + r),
                 outline=theme["accent"],
-                width=2,
+                width=3 if idx_r == 1 else 2,
             )
 
-    big_font = _load_chinese_font(54, bold=True)
+    # 角落装饰十字准星点
+    for px, py in ((x1 + 24, y1 + 24), (x2 - 24, y1 + 24), (x1 + 24, y2 - 24), (x2 - 24, y2 - 24)):
+        draw.ellipse((px - 4, py - 4, px + 4, py + 4), fill=theme["accent"])
+
+    big_font = _load_chinese_font(52, bold=True)
     tag_text = f"0{scene_idx + 1}"
     tb = draw.textbbox((0, 0), tag_text, font=big_font)
     tw, th = tb[2] - tb[0], tb[3] - tb[1]
     draw.text(
-        (cx - tw // 2, cy - th // 2 - 22),
+        (cx - tw // 2, cy - th // 2 - 16),
         tag_text,
         font=big_font,
         fill=theme["accent"],
     )
 
-    sub_font = _load_chinese_font(20, bold=True)
-    short_label = title[:10]
+    sub_font = _load_chinese_font(21, bold=True)
+    short_label = title[:11]
     sb = draw.textbbox((0, 0), short_label, font=sub_font)
     sw = sb[2] - sb[0]
     draw.text(
-        (cx - sw // 2, cy + 28),
+        (cx - sw // 2, cy + 32),
         short_label,
         font=sub_font,
         fill=theme["title_color"],
     )
 
-    foot_font = _load_chinese_font(15, bold=False)
-    foot_txt = f"SECTION {scene_idx + 1} OF {total_scenes}"
-    fb = draw.textbbox((0, 0), foot_txt, font=foot_font)
-    draw.text(
-        (cx - (fb[2] - fb[0]) // 2, y2 - 36),
-        foot_txt,
-        font=foot_font,
-        fill=theme["muted_color"],
-    )
+    # 底部聚焦关键词胶囊
+    if bullets:
+        focus_b = str(bullets[min(active_step, len(bullets) - 1)])[:14]
+        tag_font = _load_chinese_font(15, bold=True)
+        fb = draw.textbbox((0, 0), focus_b, font=tag_font)
+        fw = (fb[2] - fb[0]) + 28
+        pill_y = y2 - 54
+        draw.rounded_rectangle(
+            (cx - fw // 2, pill_y, cx + fw // 2, pill_y + 32),
+            radius=16,
+            fill=theme["accent"],
+        )
+        draw.text(
+            (cx - (fb[2] - fb[0]) // 2, pill_y + 6),
+            focus_b,
+            font=tag_font,
+            fill=theme["badge_text"],
+        )
+
+
+def _draw_bullet_items(
+    draw: ImageDraw.ImageDraw,
+    bullets: List[str],
+    start_x: int,
+    start_y: int,
+    max_w: int,
+    max_bottom_y: int,
+    theme: Dict[str, Any],
+    visible_count: Optional[int] = None,
+    active_idx: Optional[int] = None,
+) -> None:
+    """绘制支持渐进式弹出与当前讲解项发光高亮的要点列表"""
+    bullet_font = _load_chinese_font(22, bold=False)
+    bullet_bold = _load_chinese_font(22, bold=True)
+    num_font = _load_chinese_font(16, bold=True)
+
+    shown_bullets = bullets[:4]
+    if visible_count is not None:
+        shown_bullets = shown_bullets[: max(1, visible_count)]
+
+    cur_y = start_y
+    for b_idx, b_text in enumerate(shown_bullets):
+        is_active = active_idx is not None and b_idx == active_idx
+        use_font = bullet_bold if is_active else bullet_font
+        b_lines = _wrap_text_by_pixel(
+            draw, str(b_text), use_font, max_w - 64, max_lines=2
+        )
+        block_h = len(b_lines) * 33 + 16
+        if cur_y + block_h > max_bottom_y:
+            break
+
+        if is_active:
+            # 当前讲解项高亮发光底卡与左侧强调竖条
+            draw.rounded_rectangle(
+                (start_x - 10, cur_y - 6, start_x + max_w - 4, cur_y + block_h - 6),
+                radius=12,
+                fill=theme["highlight_bg"],
+                outline=theme["accent"],
+                width=2,
+            )
+        # 序号徽章
+        badge_fill = theme["accent"] if (active_idx is None or b_idx <= active_idx) else theme["accent_soft"]
+        draw.rounded_rectangle(
+            (start_x + 2, cur_y + 3, start_x + 32, cur_y + 33),
+            radius=8,
+            fill=badge_fill,
+        )
+        num_str = str(b_idx + 1)
+        nb = draw.textbbox((0, 0), num_str, font=num_font)
+        draw.text(
+            (start_x + 17 - (nb[2] - nb[0]) // 2, cur_y + 6),
+            num_str,
+            font=num_font,
+            fill=theme["badge_text"],
+        )
+
+        line_y = cur_y + 2
+        txt_fill = theme["title_color"] if is_active else theme["text_color"]
+        for bl in b_lines:
+            draw.text((start_x + 46, line_y), bl, font=use_font, fill=txt_fill)
+            line_y += 33
+
+        cur_y += block_h + 10
 
 
 def render_base_slide(
@@ -288,27 +432,34 @@ def render_base_slide(
     total_scenes: int,
     theme_key: str = "tech_blue",
     aspect_ratio: str = "16:9",
+    visible_bullet_count: Optional[int] = None,
+    active_bullet_idx: Optional[int] = None,
+    image_zoom: float = 1.0,
 ) -> Image.Image:
-    """渲染单页分镜静态底图（不含底部动态逐句字幕）"""
+    """渲染单页分镜画面（支持静态全览与动态逐条递进高亮模式）"""
     theme = THEMES.get(theme_key, THEMES["tech_blue"])
     is_vertical = aspect_ratio == "9:16"
     width, height = (720, 1280) if is_vertical else (1280, 720)
 
-    base = _create_gradient_background(width, height, theme["bg_top"], theme["bg_bottom"])
+    base = _create_gradient_background(
+        width, height, theme["bg_top"], theme["bg_bottom"], theme["accent"]
+    )
     overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
 
-    # 顶部全局播放进度指示条
+    # 顶部全局播放进度条
     prog_w = int(width * ((scene_idx + 1) / max(1, total_scenes)))
+    draw.rectangle((0, 0, width, 6), fill=theme["accent_soft"])
     draw.rectangle((0, 0, prog_w, 6), fill=theme["accent"])
 
     title_text = str(scene.get("title", f"核心要点 {scene_idx + 1}"))
     bullets = list(scene.get("bullets", []))
     img_path = str(scene.get("image_path", ""))
+    step_num = active_bullet_idx if active_bullet_idx is not None else 0
 
     if not is_vertical:
         # ================= 16:9 横屏演示卡片布局 =================
-        card_box = (48, 38, width - 48, height - 112)
+        card_box = (46, 36, width - 46, height - 110)
         draw.rounded_rectangle(
             card_box,
             radius=24,
@@ -317,87 +468,74 @@ def render_base_slide(
             width=2,
         )
 
-        # 顶部栏：分镜序号胶囊 + 项目总标题水印
         pill_font = _load_chinese_font(16, bold=True)
-        pill_txt = f"PART {scene_idx + 1:02d} / {total_scenes:02d}"
-        draw.rounded_rectangle((88, 68, 226, 102), radius=17, fill=theme["accent"])
+        pill_txt = f"SCENE {scene_idx + 1:02d} / {total_scenes:02d}"
+        draw.rounded_rectangle((86, 66, 232, 100), radius=17, fill=theme["accent"])
         pb = draw.textbbox((0, 0), pill_txt, font=pill_font)
         draw.text(
-            (157 - (pb[2] - pb[0]) // 2, 74),
+            (159 - (pb[2] - pb[0]) // 2, 72),
             pill_txt,
             font=pill_font,
             fill=theme["badge_text"],
         )
 
         wm_font = _load_chinese_font(16, bold=False)
-        wm_txt = f"《{video_title[:18]}》"
+        wm_txt = f"《{video_title[:20]}》"
         wb = draw.textbbox((0, 0), wm_txt, font=wm_font)
         draw.text(
-            (width - 88 - (wb[2] - wb[0]), 74),
+            (width - 86 - (wb[2] - wb[0]), 72),
             wm_txt,
             font=wm_font,
             fill=theme["muted_color"],
         )
 
-        # 左栏：主标题 + 装饰分割线 + 核心要点列表
-        left_x = 88
-        left_max_w = 575
-        title_font = _load_chinese_font(36, bold=True)
-        t_lines = _wrap_text_by_pixel(draw, title_text, title_font, left_max_w, max_lines=2)
-        cur_y = 126
+        left_x = 86
+        left_max_w = 578
+        title_font = _load_chinese_font(35, bold=True)
+        t_lines = _wrap_text_by_pixel(
+            draw, title_text, title_font, left_max_w, max_lines=2
+        )
+        cur_y = 122
         for ln in t_lines:
             draw.text((left_x, cur_y), ln, font=title_font, fill=theme["title_color"])
-            cur_y += 48
+            cur_y += 46
 
-        cur_y += 10
+        cur_y += 8
         draw.rounded_rectangle(
-            (left_x, cur_y, left_x + 76, cur_y + 5), radius=3, fill=theme["accent"]
+            (left_x, cur_y, left_x + 84, cur_y + 5), radius=3, fill=theme["accent"]
         )
-        cur_y += 28
+        cur_y += 26
 
-        bullet_font = _load_chinese_font(23, bold=False)
-        num_font = _load_chinese_font(17, bold=True)
-        for b_idx, b_text in enumerate(bullets[:4]):
-            if cur_y > height - 185:
-                break
-            # 序号圆角方块
-            draw.rounded_rectangle(
-                (left_x, cur_y + 4, left_x + 30, cur_y + 34),
-                radius=8,
-                fill=theme["accent"],
-            )
-            num_str = str(b_idx + 1)
-            nb = draw.textbbox((0, 0), num_str, font=num_font)
-            draw.text(
-                (left_x + 15 - (nb[2] - nb[0]) // 2, cur_y + 7),
-                num_str,
-                font=num_font,
-                fill=theme["badge_text"],
-            )
-            b_lines = _wrap_text_by_pixel(
-                draw, str(b_text), bullet_font, left_max_w - 48, max_lines=2
-            )
-            for bl in b_lines:
-                draw.text(
-                    (left_x + 44, cur_y + 2),
-                    bl,
-                    font=bullet_font,
-                    fill=theme["text_color"],
-                )
-                cur_y += 34
-            cur_y += 18
+        _draw_bullet_items(
+            draw=draw,
+            bullets=bullets,
+            start_x=left_x,
+            start_y=cur_y,
+            max_w=left_max_w,
+            max_bottom_y=height - 132,
+            theme=theme,
+            visible_count=visible_bullet_count,
+            active_idx=active_bullet_idx,
+        )
 
-        # 右栏：用户配图卡片（若无配图则绘制科技感概念插画卡）
-        img_box = (706, 120, 1192, 566)
+        img_box = (706, 116, 1194, 570)
         fitted = _render_fitted_image_card(
             img_path,
             img_box[2] - img_box[0],
             img_box[3] - img_box[1],
             theme["card_border"],
+            zoom=image_zoom,
         )
         if fitted is None:
             _draw_placeholder_concept_card(
-                draw, img_box, scene_idx, total_scenes, title_text, theme
+                draw,
+                img_box,
+                scene_idx,
+                total_scenes,
+                title_text,
+                bullets,
+                theme,
+                active_step=step_num,
             )
         base = Image.alpha_composite(base, overlay)
         if fitted is not None:
@@ -405,7 +543,7 @@ def render_base_slide(
 
     else:
         # ================= 9:16 竖屏短视频卡片布局 =================
-        card_box = (36, 44, width - 36, height - 170)
+        card_box = (36, 42, width - 36, height - 166)
         draw.rounded_rectangle(
             card_box,
             radius=26,
@@ -415,60 +553,54 @@ def render_base_slide(
         )
 
         pill_font = _load_chinese_font(17, bold=True)
-        pill_txt = f"PART {scene_idx + 1:02d} / {total_scenes:02d}  ·  {video_title[:10]}"
+        pill_txt = f"SCENE {scene_idx + 1:02d}/{total_scenes:02d} · {video_title[:11]}"
         pb = draw.textbbox((0, 0), pill_txt, font=pill_font)
         pw = (pb[2] - pb[0]) + 36
-        draw.rounded_rectangle((68, 76, 68 + pw, 112), radius=18, fill=theme["accent"])
-        draw.text((86, 82), pill_txt, font=pill_font, fill=theme["badge_text"])
+        draw.rounded_rectangle((68, 74, 68 + pw, 110), radius=18, fill=theme["accent"])
+        draw.text((86, 80), pill_txt, font=pill_font, fill=theme["badge_text"])
 
-        title_font = _load_chinese_font(36, bold=True)
-        t_lines = _wrap_text_by_pixel(draw, title_text, title_font, width - 136, max_lines=2)
-        cur_y = 132
+        title_font = _load_chinese_font(35, bold=True)
+        t_lines = _wrap_text_by_pixel(
+            draw, title_text, title_font, width - 136, max_lines=2
+        )
+        cur_y = 128
         for ln in t_lines:
             draw.text((68, cur_y), ln, font=title_font, fill=theme["title_color"])
-            cur_y += 48
+            cur_y += 46
 
-        # 中部配图区
-        img_top = max(242, cur_y + 14)
-        img_box = (68, img_top, width - 68, img_top + 380)
+        img_top = max(236, cur_y + 12)
+        img_box = (68, img_top, width - 68, img_top + 368)
         fitted = _render_fitted_image_card(
             img_path,
             img_box[2] - img_box[0],
             img_box[3] - img_box[1],
             theme["card_border"],
+            zoom=image_zoom,
         )
         if fitted is None:
             _draw_placeholder_concept_card(
-                draw, img_box, scene_idx, total_scenes, title_text, theme
+                draw,
+                img_box,
+                scene_idx,
+                total_scenes,
+                title_text,
+                bullets,
+                theme,
+                active_step=step_num,
             )
 
-        # 下部要点列表区
-        cur_y = img_box[3] + 34
-        bullet_font = _load_chinese_font(24, bold=False)
-        num_font = _load_chinese_font(17, bold=True)
-        for b_idx, b_text in enumerate(bullets[:4]):
-            if cur_y > height - 235:
-                break
-            draw.rounded_rectangle(
-                (68, cur_y + 4, 98, cur_y + 34), radius=8, fill=theme["accent"]
-            )
-            num_str = str(b_idx + 1)
-            nb = draw.textbbox((0, 0), num_str, font=num_font)
-            draw.text(
-                (83 - (nb[2] - nb[0]) // 2, cur_y + 7),
-                num_str,
-                font=num_font,
-                fill=theme["badge_text"],
-            )
-            b_lines = _wrap_text_by_pixel(
-                draw, str(b_text), bullet_font, width - 186, max_lines=2
-            )
-            for bl in b_lines:
-                draw.text(
-                    (112, cur_y + 2), bl, font=bullet_font, fill=theme["text_color"]
-                )
-                cur_y += 35
-            cur_y += 18
+        cur_y = img_box[3] + 28
+        _draw_bullet_items(
+            draw=draw,
+            bullets=bullets,
+            start_x=68,
+            start_y=cur_y,
+            max_w=width - 136,
+            max_bottom_y=height - 190,
+            theme=theme,
+            visible_count=visible_bullet_count,
+            active_idx=active_bullet_idx,
+        )
 
         base = Image.alpha_composite(base, overlay)
         if fitted is not None:
@@ -480,7 +612,7 @@ def render_base_slide(
 def add_subtitle_overlay(
     base_slide: Image.Image, subtitle_text: str, aspect_ratio: str = "16:9"
 ) -> np.ndarray:
-    """在底图底部叠加半透明磨砂感字幕条，返回供 MoviePy 使用的 RGB NumPy 数组"""
+    """在底图底部叠加精致磨砂感字幕胶囊，返回 RGB NumPy 数组"""
     frame = base_slide.copy()
     width, height = frame.size
     is_vertical = aspect_ratio == "9:16"
@@ -493,11 +625,13 @@ def add_subtitle_overlay(
         draw, subtitle_text, sub_font, int(width * 0.84), max_lines=2
     )
     text_str = "\n".join(lines)
-    tb = draw.multiline_textbbox((0, 0), text_str, font=sub_font, align="center", spacing=6)
+    tb = draw.multiline_textbbox(
+        (0, 0), text_str, font=sub_font, align="center", spacing=6
+    )
     tw, th = tb[2] - tb[0], tb[3] - tb[1]
 
-    pad_x, pad_y = 28, 13
-    cy = height - 56 if not is_vertical else height - 96
+    pad_x, pad_y = 30, 13
+    cy = height - 55 if not is_vertical else height - 94
     cx = width // 2
 
     pill_box = (
@@ -506,7 +640,13 @@ def add_subtitle_overlay(
         cx + tw // 2 + pad_x,
         cy + th // 2 + pad_y,
     )
-    draw.rounded_rectangle(pill_box, radius=16, fill=(15, 23, 42, 218))
+    draw.rounded_rectangle(
+        pill_box,
+        radius=18,
+        fill=(15, 23, 42, 224),
+        outline=(148, 163, 184, 90),
+        width=1,
+    )
     draw.multiline_text(
         (cx - tw // 2, cy - th // 2 - 2),
         text_str,
@@ -521,15 +661,23 @@ def add_subtitle_overlay(
 
 
 def _set_clip_duration(clip: Any, duration: float) -> Any:
-    return clip.with_duration(duration) if hasattr(clip, "with_duration") else clip.set_duration(duration)
+    return (
+        clip.with_duration(duration)
+        if hasattr(clip, "with_duration")
+        else clip.set_duration(duration)
+    )
 
 
 def _set_clip_audio(clip: Any, audio: Any) -> Any:
-    return clip.with_audio(audio) if hasattr(clip, "with_audio") else clip.set_audio(audio)
+    return (
+        clip.with_audio(audio)
+        if hasattr(clip, "with_audio")
+        else clip.set_audio(audio)
+    )
 
 
 def _apply_fade_effects(clip: Any, fade_sec: float = 0.25) -> Any:
-    """兼容 MoviePy 2.x 与 1.x 的淡入淡出转场效果"""
+    """兼容 MoviePy 2.x 与 1.x 的淡入淡出转场"""
     try:
         from moviepy import vfx
 
@@ -552,18 +700,32 @@ def render_presentation_video(
     theme_key: str = "tech_blue",
     aspect_ratio: str = "16:9",
     voice: str = "zh-CN-XiaoxiaoNeural",
+    speech_rate: str = "+10%",
+    bgm_style: str = "tech_pulse",
+    dynamic_reveal: bool = True,
     progress_callback: Optional[Callable[[float, str], None]] = None,
 ) -> Dict[str, str]:
     """
-    核心合成流水线：
-    1. 逐幕调用 edge-tts 生成口播音频与逐句字幕时长
-    2. Pillow 渲染主题演示卡片与逐句同步字幕画面
-    3. MoviePy 添加转场并编码输出 H.264 MP4 与外挂 SRT 字幕文件
+    2.0 核心合成流水线：
+    1. 逐幕生成可调语速口播音频与逐句字幕时间轴；
+    2. 按口播分句动态渲染「要点逐条弹出高亮 + 配图镜头推近」画面帧；
+    3. 自动合成无版权环境背景音乐 (Ambient BGM) 并与人声双轨混音；
+    4. 导出高清 H.264 MP4 与 SRT 外挂字幕。
     """
     try:
-        from moviepy import AudioFileClip, ImageClip, concatenate_videoclips
+        from moviepy import (
+            AudioFileClip,
+            CompositeAudioClip,
+            ImageClip,
+            concatenate_videoclips,
+        )
     except ImportError:
-        from moviepy.editor import AudioFileClip, ImageClip, concatenate_videoclips  # type: ignore
+        from moviepy.editor import (  # type: ignore
+            AudioFileClip,
+            CompositeAudioClip,
+            ImageClip,
+            concatenate_videoclips,
+        )
 
     output_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -578,32 +740,56 @@ def render_presentation_video(
     for idx, scene in enumerate(scenes):
         if progress_callback:
             progress_callback(
-                0.1 + 0.55 * (idx / max(1, total_scenes)),
-                f"正在合成第 {idx + 1}/{total_scenes} 幕配音与动态字幕画面...",
+                0.08 + 0.56 * (idx / max(1, total_scenes)),
+                f"正在合成第 {idx + 1}/{total_scenes} 幕配音与动态递进画面...",
             )
 
-        narration = str(scene.get("narration", "")).strip() or str(scene.get("title", ""))
+        narration = str(scene.get("narration", "")).strip() or str(
+            scene.get("title", "")
+        )
         audio_path, audio_dur, sub_segments = synthesize_scene_audio(
             narration=narration,
             voice=voice,
             out_dir=work_audio_dir,
             scene_index=idx,
+            speech_rate=speech_rate,
         )
 
-        base_slide = render_base_slide(
-            video_title=video_title,
-            scene=scene,
-            scene_idx=idx,
-            total_scenes=total_scenes,
-            theme_key=theme_key,
-            aspect_ratio=aspect_ratio,
-        )
+        num_bullets = max(1, min(4, len(scene.get("bullets", []))))
+        num_segs = max(1, len(sub_segments))
 
-        # 为该分镜内的每一句口播生成同步切换字幕的子片段
         sub_clips = []
-        for seg in sub_segments:
+        for seg_idx, seg in enumerate(sub_segments):
+            if dynamic_reveal:
+                # 随说话句子推进，逐条弹出要点并高亮当前讲解项，同时镜头微微推近
+                cur_b = min(
+                    num_bullets - 1,
+                    int((seg_idx * num_bullets) / num_segs),
+                )
+                zoom_factor = 1.0 + 0.07 * (seg_idx / max(1, num_segs - 1)) if num_segs > 1 else 1.0
+                step_slide = render_base_slide(
+                    video_title=video_title,
+                    scene=scene,
+                    scene_idx=idx,
+                    total_scenes=total_scenes,
+                    theme_key=theme_key,
+                    aspect_ratio=aspect_ratio,
+                    visible_bullet_count=cur_b + 1,
+                    active_bullet_idx=cur_b,
+                    image_zoom=zoom_factor,
+                )
+            else:
+                step_slide = render_base_slide(
+                    video_title=video_title,
+                    scene=scene,
+                    scene_idx=idx,
+                    total_scenes=total_scenes,
+                    theme_key=theme_key,
+                    aspect_ratio=aspect_ratio,
+                )
+
             frame_arr = add_subtitle_overlay(
-                base_slide, seg["text"], aspect_ratio=aspect_ratio
+                step_slide, seg["text"], aspect_ratio=aspect_ratio
             )
             ic = _set_clip_duration(ImageClip(frame_arr), seg["duration"])
             sub_clips.append(ic)
@@ -624,7 +810,7 @@ def render_presentation_video(
 
         audio_clip = AudioFileClip(str(audio_path))
         audio_clips_to_close.append(audio_clip)
-        # 对齐音画精确时长并施加柔和淡入淡出转场
+
         safe_dur = min(float(scene_visual.duration), float(audio_clip.duration))
         if abs(float(scene_visual.duration) - float(audio_clip.duration)) > 0.05:
             scene_visual = _set_clip_duration(scene_visual, float(audio_clip.duration))
@@ -635,13 +821,30 @@ def render_presentation_video(
 
         scene_video_clips.append(scene_visual)
 
-    if progress_callback:
-        progress_callback(0.75, "正在编码导出高清 MP4 短视频，请稍候...")
-
     final_video = concatenate_videoclips(scene_video_clips, method="compose")
+
+    # 合成并混入轻柔背景音乐 (Ambient BGM)
+    if bgm_style != "none" and float(final_video.duration or 0) > 1.0:
+        if progress_callback:
+            progress_callback(0.70, "正在合成轻柔背景配乐并进行人声双轨混音...")
+        bgm_wav = generate_ambient_bgm_wav(
+            work_audio_dir / "ambient_bgm.wav",
+            duration_sec=float(final_video.duration),
+            style_key=bgm_style,
+        )
+        if bgm_wav and bgm_wav.exists():
+            bgm_clip = AudioFileClip(str(bgm_wav))
+            audio_clips_to_close.append(bgm_clip)
+            if final_video.audio is not None:
+                mixed_audio = CompositeAudioClip([final_video.audio, bgm_clip])
+                mixed_audio = _set_clip_duration(mixed_audio, float(final_video.duration))
+                final_video = _set_clip_audio(final_video, mixed_audio)
+
+    if progress_callback:
+        progress_callback(0.78, "正在高速编码导出高清 MP4 短视频，请稍候...")
+
     mp4_path = output_dir / f"video_{stamp}.mp4"
     srt_path = output_dir / f"video_{stamp}.srt"
-
     export_srt_file(srt_timeline, srt_path)
 
     final_video.write_videofile(
@@ -654,7 +857,6 @@ def render_presentation_video(
         logger=None,
     )
 
-    # 释放文件句柄
     try:
         final_video.close()
         for ac in audio_clips_to_close:
@@ -669,4 +871,5 @@ def render_presentation_video(
         "video_path": str(mp4_path),
         "srt_path": str(srt_path),
         "duration": f"{global_cursor:.1f}",
+        "subtitle_count": str(len(srt_timeline)),
     }

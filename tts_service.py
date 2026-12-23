@@ -1,8 +1,8 @@
 """
-语音合成与字幕时间轴业务层 (TTS & Subtitle Timeline Service)
-调用微软 Edge 免费神经网络语音库 (edge-tts) 生成自然口播 MP3，
-并按语义标点自动切分动态字幕时间轴，支持导出标准 .srt 字幕文件。
-内置离线静音音频降级保护，确保无网环境下系统依然可完整合成视频。
+语音合成、字幕时间轴与背景配乐业务层 (TTS, Subtitle & Ambient BGM Service - v2.0)
+1. 调用微软 Edge 神经网络语音库 (edge-tts) 生成多音色、可调语速的自然口播 MP3；
+2. 按语义标点切分动态字幕时间轴，导出标准 .srt 字幕文件；
+3. 内置基于 NumPy 的无版权环境轻音乐 (Ambient BGM) 合成器，混音后彻底告别干瘪朗读感。
 """
 
 import asyncio
@@ -12,15 +12,29 @@ import re
 import struct
 import wave
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import edge_tts
+import numpy as np
 
 VOICE_OPTIONS: Dict[str, str] = {
-    "温柔科普女声（晓晓 - 推荐）": "zh-CN-XiaoxiaoNeural",
-    "阳光解说男声（云希）": "zh-CN-YunxiNeural",
-    "沉稳播音男声（云健）": "zh-CN-YunjianNeural",
-    "活泼短视频女声（晓伊）": "zh-CN-XiaoyiNeural",
+    "温柔科普女声（晓晓 · 推荐）": "zh-CN-XiaoxiaoNeural",
+    "阳光解说男声（云希 · 活力）": "zh-CN-YunxiNeural",
+    "沉稳播音男声（云健 · 汇报）": "zh-CN-YunjianNeural",
+    "俏皮短视频女声（晓伊 · 轻快）": "zh-CN-XiaoyiNeural",
+}
+
+SPEECH_RATES: Dict[str, str] = {
+    "轻快短视频语速 (+10% · 推荐)": "+10%",
+    "标准自然语速 (+0%)": "+0%",
+    "高能快节奏 (+18%)": "+18%",
+    "沉稳汇报慢速 (-8%)": "-8%",
+}
+
+BGM_OPTIONS: Dict[str, str] = {
+    "tech_pulse": "🎵 轻柔科技律动（推荐 · 自动压低音量不抢人声）",
+    "warm_ambient": "🎹 温暖舒缓和弦垫音（适合学术汇报/科普）",
+    "none": "🔇 纯净人声（不添加背景音乐）",
 }
 
 
@@ -41,7 +55,6 @@ def split_narration_clauses(text: str, max_chars: int = 22) -> List[str]:
     clauses: List[str] = []
     buffer = ""
     for part in raw_parts:
-        # 超长单句二次切分
         while len(part) > max_chars:
             if buffer:
                 clauses.append(buffer)
@@ -63,13 +76,15 @@ def split_narration_clauses(text: str, max_chars: int = 22) -> List[str]:
     return clauses if clauses else [clean[:max_chars]]
 
 
-async def _edge_tts_save_async(text: str, voice: str, out_path: Path) -> None:
-    communicate = edge_tts.Communicate(text=text, voice=voice)
+async def _edge_tts_save_async(
+    text: str, voice: str, rate: str, out_path: Path
+) -> None:
+    communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate)
     await communicate.save(str(out_path))
 
 
 def _generate_fallback_wav(out_wav_path: Path, duration_sec: float) -> Path:
-    """离线兜底：生成指定时长的轻柔静音 WAV 文件，防止断网答辩时报错"""
+    """离线兜底：生成指定时长的静音 WAV 文件，防止断网答辩时报错"""
     sample_rate = 22050
     num_samples = int(sample_rate * duration_sec)
     out_wav_path.parent.mkdir(parents=True, exist_ok=True)
@@ -77,7 +92,6 @@ def _generate_fallback_wav(out_wav_path: Path, duration_sec: float) -> Path:
         wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
-        # 极轻微底噪/静音帧
         silence_chunk = struct.pack("<h", 0) * sample_rate
         full_secs = num_samples // sample_rate
         rem_samples = num_samples % sample_rate
@@ -85,6 +99,83 @@ def _generate_fallback_wav(out_wav_path: Path, duration_sec: float) -> Path:
             wf.writeframesraw(silence_chunk)
         if rem_samples > 0:
             wf.writeframesraw(struct.pack("<h", 0) * rem_samples)
+    return out_wav_path
+
+
+def generate_ambient_bgm_wav(
+    out_wav_path: Path, duration_sec: float, style_key: str = "tech_pulse"
+) -> Optional[Path]:
+    """
+    使用 NumPy 向量化合成无版权轻柔环境背景音乐 (Ambient Chord Pad BGM)：
+    自动控制低音量包络与首尾淡入淡出，温暖柔和不干扰人声解说。
+    """
+    if style_key == "none" or duration_sec <= 0.5:
+        return None
+
+    sample_rate = 22050
+    total_samples = int(sample_rate * duration_sec)
+    out_wav_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # 温暖和弦进行 (Am7 -> Fmaj7 -> Cmaj7 -> G6)
+    chords = [
+        [220.00, 261.63, 329.63, 392.00],
+        [174.61, 220.00, 261.63, 329.63],
+        [130.81, 196.00, 261.63, 329.63],
+        [196.00, 246.94, 293.66, 392.00],
+    ]
+    bar_sec = 3.2 if style_key == "tech_pulse" else 4.5
+    bar_samples = int(sample_rate * bar_sec)
+
+    signal = np.zeros(total_samples, dtype=np.float32)
+    cursor = 0
+    chord_idx = 0
+
+    while cursor < total_samples:
+        seg_len = min(bar_samples, total_samples - cursor)
+        t = np.arange(seg_len, dtype=np.float32) / sample_rate
+        freqs = chords[chord_idx % len(chords)]
+
+        chord_wave = np.zeros(seg_len, dtype=np.float32)
+        for f in freqs:
+            # 基频正弦波 + 微弱泛音，营造柔和合成器铺底质感
+            chord_wave += np.sin(2.0 * np.pi * f * t) + 0.25 * np.sin(
+                2.0 * np.pi * (f * 2.0) * t
+            )
+        chord_wave /= len(freqs) * 1.25
+
+        # 小节平滑包络避免切换爆音
+        env = np.ones(seg_len, dtype=np.float32)
+        fade_n = min(int(0.35 * sample_rate), seg_len // 3)
+        if fade_n > 1:
+            ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+            env[:fade_n] *= ramp
+            env[-fade_n:] *= ramp[::-1]
+
+        if style_key == "tech_pulse":
+            # 叠加轻柔呼吸律动感 (2 Hz 轻微脉动)
+            pulse = 0.78 + 0.22 * np.sin(2.0 * np.pi * 1.5 * t)
+            chord_wave *= pulse
+            # 极轻柔清脆高频泛音点缀
+            arp_freq = freqs[(chord_idx + 1) % len(freqs)] * 2.0
+            arp_env = np.exp(-3.5 * (t % 0.8))
+            chord_wave += 0.14 * np.sin(2.0 * np.pi * arp_freq * t) * arp_env
+
+        signal[cursor : cursor + seg_len] = chord_wave * env
+        cursor += seg_len
+        chord_idx += 1
+
+    # 全局首尾淡入淡出与低音量压制（峰值约 0.075，绝不盖过人声）
+    g_fade = min(int(1.2 * sample_rate), total_samples // 4)
+    if g_fade > 1:
+        signal[:g_fade] *= np.linspace(0.0, 1.0, g_fade, dtype=np.float32)
+        signal[-g_fade:] *= np.linspace(1.0, 0.0, g_fade, dtype=np.float32)
+
+    pcm = np.clip(signal * 0.075 * 32767.0, -32767, 32767).astype(np.int16)
+    with wave.open(str(out_wav_path), "w") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm.tobytes())
     return out_wav_path
 
 
@@ -106,6 +197,7 @@ def synthesize_scene_audio(
     voice: str,
     out_dir: Path,
     scene_index: int,
+    speech_rate: str = "+10%",
 ) -> Tuple[Path, float, List[Dict[str, Any]]]:
     """
     为单个分镜生成配音文件并计算逐句字幕时长。
@@ -117,18 +209,17 @@ def synthesize_scene_audio(
 
     audio_path = mp3_path
     try:
-        # 在独立线程执行异步协程，避免与 Streamlit 事件循环冲突
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(
-                asyncio.run, _edge_tts_save_async(clean_text, voice, mp3_path)
+                asyncio.run,
+                _edge_tts_save_async(clean_text, voice, speech_rate, mp3_path),
             )
-            future.result(timeout=30)
+            future.result(timeout=32)
         if not mp3_path.exists() or mp3_path.stat().st_size < 200:
             raise RuntimeError("生成的 MP3 文件为空")
         total_duration = _read_audio_duration(mp3_path)
     except Exception:
-        # 断网或接口超时自动降级至离线 WAV
-        est_duration = max(3.0, round(len(clean_text) / 4.2, 2))
+        est_duration = max(3.0, round(len(clean_text) / 4.4, 2))
         wav_path = out_dir / f"scene_{scene_index + 1:02d}_fallback.wav"
         audio_path = _generate_fallback_wav(wav_path, est_duration)
         total_duration = est_duration
