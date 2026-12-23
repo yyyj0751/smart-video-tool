@@ -80,14 +80,29 @@ st.markdown(
     """
     <style>
     .stApp { background-color: #f8fafc; }
+    header[data-testid="stHeader"] {
+        background-color: rgba(248, 250, 252, 0.85);
+        backdrop-filter: blur(6px);
+    }
     .block-container {
-        padding-top: 1.1rem;
-        padding-bottom: 2.4rem;
+        padding-top: 3.6rem !important;
+        padding-bottom: 2.5rem !important;
         max-width: 1300px;
     }
     section[data-testid="stSidebar"] {
         background-color: #ffffff;
         border-right: 1px solid #e2e8f0;
+    }
+    section[data-testid="stSidebar"] .block-container {
+        padding-top: 2.2rem !important;
+    }
+
+    /* 统一分段开关激活态为蓝紫色 */
+    button[aria-pressed="true"] {
+        background-color: #eef2ff !important;
+        border-color: #4f46e5 !important;
+        color: #3730a3 !important;
+        font-weight: 700 !important;
     }
 
     button[kind="primary"],
@@ -658,7 +673,7 @@ if mode_c1.button(
     st.rerun()
 
 if mode_c2.button(
-    "Seedance 提示词直出视频（一句话 / 首帧图秒生动态大片）",
+    "Seedance 提示词直出视频（一句话 / 首帧图生视频）",
     type="primary" if st.session_state.studio_mode == "seedance_direct" else "secondary",
     use_container_width=True,
 ):
