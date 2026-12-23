@@ -60,8 +60,28 @@ SEEDANCE_PROVIDERS: Dict[str, Dict[str, Any]] = {
 }
 
 VIDEO_DISPLAY_MODES: Dict[str, str] = {
-    "fullscreen_broll": "全屏影视混剪模式（Seedance 动态视频铺满背景 + 悬浮毛玻璃角标与字幕 · 推荐）",
-    "card_pip": "演示卡片画中画模式（左侧动态发光要点列表 + 右侧播放 Seedance 动态视频窗）",
+    "fullscreen_broll": "全屏影视混剪（动态视频铺满全屏 + 毛玻璃悬浮角标与字幕 · 推荐）",
+    "card_pip": "演示卡片画中画（左侧动态发光要点 + 右侧动态视频窗口）",
+}
+
+# 一句话直出模式内置精选电影级运镜提示词
+SEEDANCE_PROMPT_PRESETS: Dict[str, Dict[str, str]] = {
+    "chip_macro": {
+        "title": "芯片流光微距",
+        "prompt": "微距电影级特写镜头缓慢向前推进，一块精密的32位微控制器芯片镶嵌在深蓝色电路板上，青色光脉冲沿电路走线高速流动，景深虚化，真实工作室体积光效，4K超清细节",
+    },
+    "future_city": {
+        "title": "未来城市航拍",
+        "prompt": "无人机航拍一镜到底平稳穿过黄昏下的未来科技智慧城市，流线型玻璃摩天大楼折射温暖夕阳余晖，空中全息数据流柔和闪烁，电影级宽画幅光影质感",
+    },
+    "drone_flight": {
+        "title": "四旋翼飞控悬停",
+        "prompt": "工业级碳纤维四旋翼无人机在山谷晨雾中平稳悬停并轻微调整姿态，螺旋桨高速旋转带动周围薄雾气流翻涌，阳光穿透云层形成丁达尔光束，写实高速摄影",
+    },
+    "ocean_datacenter": {
+        "title": "极光数据中心",
+        "prompt": "镜头沿现代化液冷AI超算机房通道平稳滑行，成排深色服务器机柜内泛出柔和极光绿与冰蓝色呼吸灯效，地面玻璃倒影清晰，满满未来硬核科技氛围",
+    },
 }
 
 
@@ -199,9 +219,17 @@ def generate_seedance_video_clip(
             resp = requests.post(tasks_url, headers=headers, json=payload_v1, timeout=25)
 
         if resp.status_code not in (200, 201):
+            raw_err = resp.text[:240]
+            if "NotFound" in raw_err or "ModelNotOpen" in raw_err or resp.status_code == 404:
+                return (
+                    None,
+                    f"模型未开通或型号不匹配 (`{model}`)：请在火山方舟「开通管理」确认已开通该模型，并在左侧选择「手动输入模型号」粘贴火山后台显示的准确模型 ID 或 ep-xxxx 接入点。（原始返回：{raw_err}）",
+                )
+            if resp.status_code == 401:
+                return None, f"火山方舟 API Key 鉴权失败 (401)：请检查复制的 ARK API Key 是否完整正确。"
             return (
                 None,
-                f"Seedance 任务提交失败 (HTTP {resp.status_code}): {resp.text[:220]}",
+                f"Seedance 任务提交失败 (HTTP {resp.status_code}): {raw_err}",
             )
 
         resp_data = resp.json()
