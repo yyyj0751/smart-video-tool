@@ -615,8 +615,16 @@ def add_subtitle_overlay(
     """在底图底部叠加精致磨砂感字幕胶囊，返回 RGB NumPy 数组"""
     frame = base_slide.copy()
     width, height = frame.size
-    is_vertical = aspect_ratio == "9:16"
+    sub_layer = _build_subtitle_rgba_layer(width, height, subtitle_text, aspect_ratio)
+    merged = Image.alpha_composite(frame, sub_layer).convert("RGB")
+    return np.array(merged)
 
+
+def _build_subtitle_rgba_layer(
+    width: int, height: int, subtitle_text: str, aspect_ratio: str = "16:9"
+) -> Image.Image:
+    """构建独立透明底的底部磨砂字幕层"""
+    is_vertical = aspect_ratio == "9:16"
     sub_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     draw = ImageDraw.Draw(sub_layer)
 
@@ -644,7 +652,7 @@ def add_subtitle_overlay(
         pill_box,
         radius=18,
         fill=(15, 23, 42, 224),
-        outline=(148, 163, 184, 90),
+        outline=(148, 163, 184, 95),
         width=1,
     )
     draw.multiline_text(
@@ -655,9 +663,225 @@ def add_subtitle_overlay(
         align="center",
         spacing=6,
     )
+    return sub_layer
 
-    merged = Image.alpha_composite(frame, sub_layer).convert("RGB")
-    return np.array(merged)
+
+def build_fullscreen_broll_hud(
+    video_title: str,
+    scene: Dict[str, Any],
+    scene_idx: int,
+    total_scenes: int,
+    subtitle_text: str,
+    theme_key: str = "tech_blue",
+    aspect_ratio: str = "16:9",
+    active_bullet_idx: int = 0,
+) -> Image.Image:
+    """
+    为 Seedance 全屏影视混剪模式构建透明 HUD 叠加图层：
+    包含上下电影感暗角渐变、顶部进度条、左上角毛玻璃章节角标、左下角当前高亮看点浮窗及底部同步字幕。
+    """
+    theme = THEMES.get(theme_key, THEMES["tech_blue"])
+    is_vertical = aspect_ratio == "9:16"
+    width, height = (720, 1280) if is_vertical else (1280, 720)
+
+    # 1. 上下柔和暗角遮罩提升动态视频上的文字可读性
+    vignette = np.zeros((height, width, 4), dtype=np.uint8)
+    top_h = 135
+    bot_h = 220 if not is_vertical else 280
+    vignette[:top_h, :, 3] = np.linspace(155, 0, top_h, dtype=np.uint8)[:, None]
+    vignette[height - bot_h :, :, 3] = np.linspace(0, 185, bot_h, dtype=np.uint8)[:, None]
+    hud = Image.fromarray(vignette, mode="RGBA")
+
+    layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+
+    # 顶部进度条
+    prog_w = int(width * ((scene_idx + 1) / max(1, total_scenes)))
+    draw.rectangle((0, 0, width, 6), fill=(255, 255, 255, 55))
+    draw.rectangle((0, 0, prog_w, 6), fill=theme["accent"])
+
+    # 左上角毛玻璃章节与分镜标题胶囊
+    title_text = str(scene.get("title", f"第 {scene_idx + 1} 幕"))
+    pill_font = _load_chinese_font(16, bold=True)
+    head_font = _load_chinese_font(26 if not is_vertical else 28, bold=True)
+
+    tag_str = f"0{scene_idx + 1}/{total_scenes:02d}"
+    tb_tag = draw.textbbox((0, 0), tag_str, font=pill_font)
+    tb_head = draw.textbbox((0, 0), title_text[:15], font=head_font)
+    tag_w = (tb_tag[2] - tb_tag[0]) + 24
+    box_w = tag_w + (tb_head[2] - tb_head[0]) + 42
+
+    draw.rounded_rectangle(
+        (36, 26, 36 + box_w, 78),
+        radius=16,
+        fill=(15, 23, 42, 196),
+        outline=(255, 255, 255, 70),
+        width=1,
+    )
+    draw.rounded_rectangle(
+        (46, 36, 46 + tag_w, 68),
+        radius=10,
+        fill=theme["accent"],
+    )
+    draw.text((58, 41), tag_str, font=pill_font, fill=theme["badge_text"])
+    draw.text(
+        (58 + tag_w, 34),
+        title_text[:15],
+        font=head_font,
+        fill=(255, 255, 255, 255),
+    )
+
+    # 右上角项目水印（横屏展示）
+    if not is_vertical:
+        wm_font = _load_chinese_font(15, bold=True)
+        wm_txt = f"《{video_title[:16]}》"
+        wb = draw.textbbox((0, 0), wm_txt, font=wm_font)
+        ww = wb[2] - wb[0]
+        draw.rounded_rectangle(
+            (width - 56 - ww, 32, width - 32, 68),
+            radius=12,
+            fill=(15, 23, 42, 155),
+        )
+        draw.text((width - 44 - ww, 39), wm_txt, font=wm_font, fill=(226, 232, 240, 235))
+
+    # 左下角当前看点悬浮条（位于底部字幕上方）
+    bullets = list(scene.get("bullets", []))
+    if bullets:
+        cur_b_txt = str(bullets[min(max(0, active_bullet_idx), len(bullets) - 1)])
+        b_font = _load_chinese_font(20, bold=True)
+        b_lines = _wrap_text_by_pixel(
+            draw, cur_b_txt, b_font, int(width * 0.72), max_lines=1
+        )
+        disp_b = f"核心看点 {min(active_bullet_idx + 1, len(bullets))}  |  {b_lines[0]}"
+        bb = draw.textbbox((0, 0), disp_b, font=b_font)
+        bw = (bb[2] - bb[0]) + 40
+        by = (height - 142) if not is_vertical else (height - 196)
+        bx = 36
+        draw.rounded_rectangle(
+            (bx, by, bx + bw, by + 44),
+            radius=12,
+            fill=(15, 23, 42, 200),
+            outline=theme["accent"],
+            width=2,
+        )
+        draw.rounded_rectangle((bx, by, bx + 8, by + 44), radius=4, fill=theme["accent"])
+        draw.text((bx + 22, by + 9), disp_b, font=b_font, fill=(248, 250, 252, 255))
+
+    hud = Image.alpha_composite(hud, layer)
+    sub_rgba = _build_subtitle_rgba_layer(width, height, subtitle_text, aspect_ratio)
+    return Image.alpha_composite(hud, sub_rgba)
+
+
+def _fit_rgb_frame_to_box(
+    frame_rgb: np.ndarray, target_w: int, target_h: int
+) -> np.ndarray:
+    """将任意尺寸的视频帧无变形居中裁剪铺满至目标宽高"""
+    fh, fw = frame_rgb.shape[:2]
+    if fw == target_w and fh == target_h:
+        return frame_rgb
+    src_img = Image.fromarray(frame_rgb)
+    scale = max(target_w / max(1, fw), target_h / max(1, fh))
+    nw, nh = max(1, int(fw * scale)), max(1, int(fh * scale))
+    resized = src_img.resize((nw, nh), Image.Resampling.BILINEAR)
+    left = (nw - target_w) // 2
+    top = (nh - target_h) // 2
+    cropped = resized.crop((left, top, left + target_w, top + target_h))
+    return np.array(cropped)
+
+
+def _get_pip_box_coords(
+    scene: Dict[str, Any], aspect_ratio: str = "16:9"
+) -> Tuple[int, int, int, int]:
+    """获取卡片画中画模式下配图/视频窗口的精确像素坐标 (x1, y1, x2, y2)"""
+    if aspect_ratio != "9:16":
+        return (706, 116, 1194, 570)
+    width = 720
+    dummy = Image.new("RGBA", (32, 32))
+    d_draw = ImageDraw.Draw(dummy)
+    t_font = _load_chinese_font(35, bold=True)
+    t_lines = _wrap_text_by_pixel(
+        d_draw, str(scene.get("title", "")), t_font, width - 136, max_lines=2
+    )
+    cur_y = 128 + len(t_lines) * 46
+    img_top = max(236, cur_y + 12)
+    return (68, img_top, width - 68, img_top + 368)
+
+
+def render_scene_preview_frame(
+    video_title: str,
+    scene: Dict[str, Any],
+    scene_idx: int,
+    total_scenes: int,
+    subtitle_text: str,
+    theme_key: str = "tech_blue",
+    aspect_ratio: str = "16:9",
+    visible_bullet_count: Optional[int] = None,
+    active_bullet_idx: Optional[int] = None,
+    video_display_mode: str = "fullscreen_broll",
+) -> np.ndarray:
+    """
+    网页端统一实时预览帧生成器：
+    若该分镜已绑定 Seedance 动态视频片段，自动抽帧合成全屏影视混剪 HUD 或画中画预览图！
+    """
+    v_clip_str = str(scene.get("video_clip_path", ""))
+    v_path = Path(v_clip_str) if v_clip_str else None
+    is_vertical = aspect_ratio == "9:16"
+    width, height = (720, 1280) if is_vertical else (1280, 720)
+
+    sample_frame: Optional[np.ndarray] = None
+    if v_path and v_path.exists():
+        try:
+            try:
+                from moviepy import VideoFileClip
+            except ImportError:
+                from moviepy.editor import VideoFileClip  # type: ignore
+            vc = VideoFileClip(str(v_path))
+            sample_t = min(0.5, max(0.0, float(vc.duration or 1.0) * 0.25))
+            sample_frame = vc.get_frame(sample_t)
+            vc.close()
+        except Exception:
+            sample_frame = None
+
+    if sample_frame is not None and video_display_mode == "fullscreen_broll":
+        bg_rgb = _fit_rgb_frame_to_box(sample_frame, width, height)
+        hud_rgba = build_fullscreen_broll_hud(
+            video_title=video_title,
+            scene=scene,
+            scene_idx=scene_idx,
+            total_scenes=total_scenes,
+            subtitle_text=subtitle_text,
+            theme_key=theme_key,
+            aspect_ratio=aspect_ratio,
+            active_bullet_idx=active_bullet_idx or 0,
+        )
+        comp = Image.alpha_composite(
+            Image.fromarray(bg_rgb).convert("RGBA"), hud_rgba
+        ).convert("RGB")
+        return np.array(comp)
+
+    p_slide = render_base_slide(
+        video_title=video_title,
+        scene=scene,
+        scene_idx=scene_idx,
+        total_scenes=total_scenes,
+        theme_key=theme_key,
+        aspect_ratio=aspect_ratio,
+        visible_bullet_count=visible_bullet_count,
+        active_bullet_idx=active_bullet_idx,
+    )
+    card_rgb = add_subtitle_overlay(p_slide, subtitle_text, aspect_ratio=aspect_ratio)
+
+    if sample_frame is not None and video_display_mode == "card_pip":
+        x1, y1, x2, y2 = _get_pip_box_coords(scene, aspect_ratio)
+        bw, bh = x2 - x1, y2 - y1
+        pip_rgb = _fit_rgb_frame_to_box(sample_frame, bw, bh)
+        mask = Image.new("L", (bw, bh), 0)
+        ImageDraw.Draw(mask).rounded_rectangle((0, 0, bw - 1, bh - 1), radius=20, fill=255)
+        mask_f = np.array(mask, dtype=np.float32)[:, :, None] / 255.0
+        roi = card_rgb[y1:y2, x1:x2].astype(np.float32)
+        card_rgb[y1:y2, x1:x2] = (pip_rgb * mask_f + roi * (1.0 - mask_f)).astype(np.uint8)
+
+    return card_rgb
 
 
 def _set_clip_duration(clip: Any, duration: float) -> Any:
@@ -693,6 +917,13 @@ def _apply_fade_effects(clip: Any, fade_sec: float = 0.25) -> Any:
         return clip
 
 
+def _pingpong_video_time(t: float, clip_dur: float) -> float:
+    """将任意秒数平滑映射为正反乒乓循环时间点，彻底消除 5 秒短片段循环跳帧感"""
+    cycle = max(0.25, clip_dur - 0.08)
+    phase = (max(0.0, t) / cycle) % 2.0
+    return (phase * cycle) if phase <= 1.0 else ((2.0 - phase) * cycle)
+
+
 def render_presentation_video(
     video_title: str,
     scenes: List[Dict[str, Any]],
@@ -705,6 +936,7 @@ def render_presentation_video(
     dynamic_reveal: bool = True,
     enable_sfx: bool = True,
     fps: int = 18,
+    video_display_mode: str = "fullscreen_broll",
     progress_callback: Optional[Callable[[float, str], None]] = None,
 ) -> Dict[str, str]:
     """
@@ -719,6 +951,8 @@ def render_presentation_video(
             AudioFileClip,
             CompositeAudioClip,
             ImageClip,
+            VideoClip,
+            VideoFileClip,
             concatenate_videoclips,
         )
     except ImportError:
@@ -726,16 +960,21 @@ def render_presentation_video(
             AudioFileClip,
             CompositeAudioClip,
             ImageClip,
+            VideoClip,
+            VideoFileClip,
             concatenate_videoclips,
         )
 
     output_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     work_audio_dir = output_dir / f"temp_audio_{stamp}"
+    is_vertical = aspect_ratio == "9:16"
+    canvas_w, canvas_h = (720, 1280) if is_vertical else (1280, 720)
 
     total_scenes = len(scenes)
     scene_video_clips = []
     audio_clips_to_close = []
+    video_clips_to_close = []
     srt_timeline: List[Dict[str, Any]] = []
     transition_timestamps: List[float] = []
     pop_timestamps: List[float] = []
@@ -764,51 +1003,157 @@ def render_presentation_video(
         num_segs = max(1, len(sub_segments))
         prev_bullet = -1
 
-        sub_clips = []
-        for seg_idx, seg in enumerate(sub_segments):
-            if dynamic_reveal:
-                cur_b = min(
-                    num_bullets - 1,
-                    int((seg_idx * num_bullets) / num_segs),
-                )
-                if cur_b > prev_bullet and seg_idx > 0:
-                    pop_timestamps.append(global_cursor)
-                prev_bullet = cur_b
-                zoom_factor = 1.0 + 0.07 * (seg_idx / max(1, num_segs - 1)) if num_segs > 1 else 1.0
-                step_slide = render_base_slide(
-                    video_title=video_title,
-                    scene=scene,
-                    scene_idx=idx,
-                    total_scenes=total_scenes,
-                    theme_key=theme_key,
-                    aspect_ratio=aspect_ratio,
-                    visible_bullet_count=cur_b + 1,
-                    active_bullet_idx=cur_b,
-                    image_zoom=zoom_factor,
-                )
-            else:
-                step_slide = render_base_slide(
-                    video_title=video_title,
-                    scene=scene,
-                    scene_idx=idx,
-                    total_scenes=total_scenes,
-                    theme_key=theme_key,
-                    aspect_ratio=aspect_ratio,
-                )
+        # 检测本幕是否绑定了有效的 Seedance 动态视频片段
+        v_clip_str = str(scene.get("video_clip_path", "")).strip()
+        raw_vclip = None
+        raw_vdur = 5.0
+        if v_clip_str and Path(v_clip_str).exists():
+            try:
+                raw_vclip = VideoFileClip(v_clip_str)
+                raw_vdur = float(raw_vclip.duration or 5.0)
+                video_clips_to_close.append(raw_vclip)
+            except Exception:
+                raw_vclip = None
 
-            frame_arr = add_subtitle_overlay(
-                step_slide, seg["text"], aspect_ratio=aspect_ratio
+        sub_clips = []
+        scene_offset = 0.0
+        for seg_idx, seg in enumerate(sub_segments):
+            cur_b = (
+                min(num_bullets - 1, int((seg_idx * num_bullets) / num_segs))
+                if dynamic_reveal
+                else 0
             )
-            ic = _set_clip_duration(ImageClip(frame_arr), seg["duration"])
-            sub_clips.append(ic)
+            if dynamic_reveal and cur_b > prev_bullet and seg_idx > 0:
+                pop_timestamps.append(global_cursor)
+            prev_bullet = cur_b
+
+            seg_dur = float(seg["duration"])
+
+            if raw_vclip is not None and video_display_mode == "fullscreen_broll":
+                # ======== 模式 A：Seedance 动态视频全屏混剪 + 毛玻璃 HUD 字幕 ========
+                hud_rgba = build_fullscreen_broll_hud(
+                    video_title=video_title,
+                    scene=scene,
+                    scene_idx=idx,
+                    total_scenes=total_scenes,
+                    subtitle_text=seg["text"],
+                    theme_key=theme_key,
+                    aspect_ratio=aspect_ratio,
+                    active_bullet_idx=cur_b,
+                )
+                hud_np = np.array(hud_rgba)
+                alpha_f = hud_np[:, :, 3:4].astype(np.float32) / 255.0
+                inv_alpha = 1.0 - alpha_f
+                fg_premult = hud_np[:, :, :3].astype(np.float32) * alpha_f
+                start_off = scene_offset
+
+                def _make_broll_frame(
+                    local_t: float,
+                    _vc: Any = raw_vclip,
+                    _vd: float = raw_vdur,
+                    _off: float = start_off,
+                    _inv: np.ndarray = inv_alpha,
+                    _fg: np.ndarray = fg_premult,
+                ) -> np.ndarray:
+                    st_t = _pingpong_video_time(_off + local_t, _vd)
+                    v_rgb = _fit_rgb_frame_to_box(_vc.get_frame(st_t), canvas_w, canvas_h)
+                    return (v_rgb * _inv + _fg).astype(np.uint8)
+
+                vc_sub = VideoClip(_make_broll_frame, duration=seg_dur)
+                sub_clips.append(vc_sub)
+
+            elif raw_vclip is not None and video_display_mode == "card_pip":
+                # ======== 模式 B：左侧动态卡片要点 + 右侧圆角框播放 Seedance 动态视频 ========
+                step_slide = render_base_slide(
+                    video_title=video_title,
+                    scene=scene,
+                    scene_idx=idx,
+                    total_scenes=total_scenes,
+                    theme_key=theme_key,
+                    aspect_ratio=aspect_ratio,
+                    visible_bullet_count=(cur_b + 1) if dynamic_reveal else None,
+                    active_bullet_idx=cur_b if dynamic_reveal else None,
+                )
+                base_card_rgb = add_subtitle_overlay(
+                    step_slide, seg["text"], aspect_ratio=aspect_ratio
+                )
+                px1, py1, px2, py2 = _get_pip_box_coords(scene, aspect_ratio)
+                pbw, pbh = px2 - px1, py2 - py1
+                pmask = Image.new("L", (pbw, pbh), 0)
+                ImageDraw.Draw(pmask).rounded_rectangle(
+                    (0, 0, pbw - 1, pbh - 1), radius=20, fill=255
+                )
+                pmask_f = np.array(pmask, dtype=np.float32)[:, :, None] / 255.0
+                pinv_f = 1.0 - pmask_f
+                roi_bg = base_card_rgb[py1:py2, px1:px2].astype(np.float32) * pinv_f
+                start_off = scene_offset
+
+                def _make_pip_frame(
+                    local_t: float,
+                    _vc: Any = raw_vclip,
+                    _vd: float = raw_vdur,
+                    _off: float = start_off,
+                    _base: np.ndarray = base_card_rgb,
+                    _m: np.ndarray = pmask_f,
+                    _rbg: np.ndarray = roi_bg,
+                    _box: Tuple[int, int, int, int] = (px1, py1, px2, py2),
+                ) -> np.ndarray:
+                    out = _base.copy()
+                    bx1, by1, bx2, by2 = _box
+                    st_t = _pingpong_video_time(_off + local_t, _vd)
+                    pip_rgb = _fit_rgb_frame_to_box(
+                        _vc.get_frame(st_t), bx2 - bx1, by2 - by1
+                    )
+                    out[by1:by2, bx1:bx2] = (pip_rgb * _m + _rbg).astype(np.uint8)
+                    return out
+
+                vc_sub = VideoClip(_make_pip_frame, duration=seg_dur)
+                sub_clips.append(vc_sub)
+
+            else:
+                # ======== 模式 C：标准图文动态递进卡片 ========
+                if dynamic_reveal:
+                    zoom_factor = (
+                        1.0 + 0.07 * (seg_idx / max(1, num_segs - 1))
+                        if num_segs > 1
+                        else 1.0
+                    )
+                    step_slide = render_base_slide(
+                        video_title=video_title,
+                        scene=scene,
+                        scene_idx=idx,
+                        total_scenes=total_scenes,
+                        theme_key=theme_key,
+                        aspect_ratio=aspect_ratio,
+                        visible_bullet_count=cur_b + 1,
+                        active_bullet_idx=cur_b,
+                        image_zoom=zoom_factor,
+                    )
+                else:
+                    step_slide = render_base_slide(
+                        video_title=video_title,
+                        scene=scene,
+                        scene_idx=idx,
+                        total_scenes=total_scenes,
+                        theme_key=theme_key,
+                        aspect_ratio=aspect_ratio,
+                    )
+
+                frame_arr = add_subtitle_overlay(
+                    step_slide, seg["text"], aspect_ratio=aspect_ratio
+                )
+                ic = _set_clip_duration(ImageClip(frame_arr), seg_dur)
+                sub_clips.append(ic)
+
             srt_timeline.append(
                 {
                     "start": global_cursor,
-                    "end": global_cursor + seg["duration"],
+                    "end": global_cursor + seg_dur,
                     "text": seg["text"],
                 }
             )
-            global_cursor += seg["duration"]
+            global_cursor += seg_dur
+            scene_offset += seg_dur
 
         scene_visual = (
             concatenate_videoclips(sub_clips, method="chain")
@@ -872,6 +1217,8 @@ def render_presentation_video(
         final_video.close()
         for ac in audio_clips_to_close:
             ac.close()
+        for vc in video_clips_to_close:
+            vc.close()
     except Exception:
         pass
 

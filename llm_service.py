@@ -49,6 +49,21 @@ LLM_PROVIDERS: Dict[str, Dict[str, Any]] = {
         "key_url": "https://cloud.siliconflow.cn/account/ak",
         "desc": "内置多款永久免费 7B/9B 模型；账户有余额时可直接选满血 DeepSeek-V3。",
     },
+    "paid_volc_ark": {
+        "label": "[付费/送额度] 火山方舟 · 豆包大模型 (与 Seedance 共用 Key)",
+        "tier": "paid",
+        "tier_badge": "字节火山方舟",
+        "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+        "models": [
+            "doubao-seed-1-6-250615",
+            "doubao-1-5-pro-32k-250115",
+            "doubao-1-5-lite-32k-250115",
+        ],
+        "default_model": "doubao-1-5-pro-32k-250115",
+        "default_img_provider": "paid_volc_seedream",
+        "key_url": "https://console.volcengine.com/ark/region:ark+cn-beijing/apikey",
+        "desc": "字节跳动火山方舟官方接口（新号赠送体验额度），同一个 ARK API Key 可直接驱动下方 Seedream 生图与 Seedance 动态视频！",
+    },
     "paid_deepseek": {
         "label": "[付费] DeepSeek 官方旗舰 (DeepSeek-V3 / R1)",
         "tier": "paid",
@@ -125,6 +140,20 @@ IMAGE_PROVIDERS: Dict[str, Dict[str, Any]] = {
         "same_key_llm": "free_siliconflow",
         "key_url": "https://cloud.siliconflow.cn/account/ak",
         "desc": "FLUX.1-schnell 与 Kolors 可免费调用；Pro 版与 FLUX.1-dev 为付费高并发商业通道，光影质感极佳。",
+    },
+    "paid_volc_seedream": {
+        "label": "[付费/送额度] 火山方舟 · 豆包 Seedream 3.0 高清生图",
+        "tier": "paid",
+        "tier_badge": "与 Seedance 共用 Key",
+        "protocol": "openai_images",
+        "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+        "models": [
+            "doubao-seedream-3-0-t2i-250415",
+        ],
+        "default_model": "doubao-seedream-3-0-t2i-250415",
+        "same_key_llm": "paid_volc_ark",
+        "key_url": "https://console.volcengine.com/ark/region:ark+cn-beijing/apikey",
+        "desc": "字节跳动火山方舟文生图模型，与豆包文本及 Seedance 视频大模型共用同一个火山方舟 API Key。",
     },
     "paid_aliyun_wanx": {
         "label": "[付费商业] 阿里云百炼 · 通义万相 2.1 (Wanx2.1 商用生图)",
@@ -251,7 +280,8 @@ def build_system_prompt(style_key: str = "vivid_blogger", target_scenes: int = 4
       ],
       "narration": "生动自然的口播解说词（50~95字，口语化连贯讲解，与上面3条看点逐句呼应）",
       "image_index": -1,
-      "image_prompt": "A futuristic microcontroller chip mounted on a glowing circuit board surrounded by floating temperature and humidity sensor holograms"
+      "image_prompt": "A futuristic microcontroller chip mounted on a glowing circuit board surrounded by floating temperature and humidity sensor holograms",
+      "video_prompt": "Smooth slow push-in camera shot of a futuristic glowing microcontroller chip on a high-tech circuit board, pulsing cyan data light streams, cinematic lighting, 4k realistic motion"
     }}
   ]
 }}"""
@@ -631,6 +661,8 @@ def generate_storyboard_offline(
                 "image_index": -1,
                 "image_path": "",
                 "image_prompt": f"Conceptual technology illustration representing {sc_title} in {video_title}, modern sleek hardware and glowing digital interface elements",
+                "video_prompt": f"Cinematic slow camera push-in shot showcasing {sc_title}, futuristic glowing tech environment, smooth particle flow, realistic studio lighting",
+                "video_clip_path": "",
             }
         )
 
@@ -724,6 +756,16 @@ def generate_storyboard(
                                 f"Modern tech concept illustration of {sc_title}",
                             )
                         ).strip(),
+                        "video_prompt": str(
+                            item.get(
+                                "video_prompt",
+                                item.get(
+                                    "image_prompt",
+                                    f"Cinematic smooth camera motion showcasing {sc_title}, modern high-tech atmosphere",
+                                ),
+                            )
+                        ).strip(),
+                        "video_clip_path": "",
                     }
                 )
             _match_images_by_keywords_or_order(scenes, image_paths)
