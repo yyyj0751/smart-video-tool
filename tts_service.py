@@ -32,9 +32,9 @@ SPEECH_RATES: Dict[str, str] = {
 }
 
 BGM_OPTIONS: Dict[str, str] = {
-    "tech_pulse": "🎵 轻柔科技律动（推荐 · 自动压低音量不抢人声）",
-    "warm_ambient": "🎹 温暖舒缓和弦垫音（适合学术汇报/科普）",
-    "none": "🔇 纯净人声（不添加背景音乐）",
+    "tech_pulse": "轻柔科技律动（推荐 · 自动压低不抢人声）",
+    "warm_ambient": "温暖舒缓和弦（适合学术汇报 / 科普）",
+    "none": "纯净人声（不加背景音乐）",
 }
 
 
@@ -103,74 +103,105 @@ def _generate_fallback_wav(out_wav_path: Path, duration_sec: float) -> Path:
 
 
 def generate_ambient_bgm_wav(
-    out_wav_path: Path, duration_sec: float, style_key: str = "tech_pulse"
+    out_wav_path: Path,
+    duration_sec: float,
+    style_key: str = "tech_pulse",
+    enable_sfx: bool = True,
+    transition_times: Optional[List[float]] = None,
+    pop_times: Optional[List[float]] = None,
 ) -> Optional[Path]:
     """
-    使用 NumPy 向量化合成无版权轻柔环境背景音乐 (Ambient Chord Pad BGM)：
-    自动控制低音量包络与首尾淡入淡出，温暖柔和不干扰人声解说。
+    使用 NumPy 向量化合成无版权环境背景音乐 (Ambient BGM) 与精准对齐的转场/弹出轻音效 (SFX)：
+    自动控制低音量包络与首尾淡入淡出，彻底提升短视频精致度且绝不抢夺人声。
     """
-    if style_key == "none" or duration_sec <= 0.5:
+    if style_key == "none" and not enable_sfx:
+        return None
+    if duration_sec <= 0.5:
         return None
 
     sample_rate = 22050
     total_samples = int(sample_rate * duration_sec)
     out_wav_path.parent.mkdir(parents=True, exist_ok=True)
-
-    # 温暖和弦进行 (Am7 -> Fmaj7 -> Cmaj7 -> G6)
-    chords = [
-        [220.00, 261.63, 329.63, 392.00],
-        [174.61, 220.00, 261.63, 329.63],
-        [130.81, 196.00, 261.63, 329.63],
-        [196.00, 246.94, 293.66, 392.00],
-    ]
-    bar_sec = 3.2 if style_key == "tech_pulse" else 4.5
-    bar_samples = int(sample_rate * bar_sec)
-
     signal = np.zeros(total_samples, dtype=np.float32)
-    cursor = 0
-    chord_idx = 0
 
-    while cursor < total_samples:
-        seg_len = min(bar_samples, total_samples - cursor)
-        t = np.arange(seg_len, dtype=np.float32) / sample_rate
-        freqs = chords[chord_idx % len(chords)]
+    if style_key != "none":
+        chords = [
+            [220.00, 261.63, 329.63, 392.00],
+            [174.61, 220.00, 261.63, 329.63],
+            [130.81, 196.00, 261.63, 329.63],
+            [196.00, 246.94, 293.66, 392.00],
+        ]
+        bar_sec = 3.2 if style_key == "tech_pulse" else 4.5
+        bar_samples = int(sample_rate * bar_sec)
 
-        chord_wave = np.zeros(seg_len, dtype=np.float32)
-        for f in freqs:
-            # 基频正弦波 + 微弱泛音，营造柔和合成器铺底质感
-            chord_wave += np.sin(2.0 * np.pi * f * t) + 0.25 * np.sin(
-                2.0 * np.pi * (f * 2.0) * t
-            )
-        chord_wave /= len(freqs) * 1.25
+        cursor = 0
+        chord_idx = 0
+        while cursor < total_samples:
+            seg_len = min(bar_samples, total_samples - cursor)
+            t = np.arange(seg_len, dtype=np.float32) / sample_rate
+            freqs = chords[chord_idx % len(chords)]
 
-        # 小节平滑包络避免切换爆音
-        env = np.ones(seg_len, dtype=np.float32)
-        fade_n = min(int(0.35 * sample_rate), seg_len // 3)
-        if fade_n > 1:
-            ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
-            env[:fade_n] *= ramp
-            env[-fade_n:] *= ramp[::-1]
+            chord_wave = np.zeros(seg_len, dtype=np.float32)
+            for f in freqs:
+                chord_wave += np.sin(2.0 * np.pi * f * t) + 0.25 * np.sin(
+                    2.0 * np.pi * (f * 2.0) * t
+                )
+            chord_wave /= len(freqs) * 1.25
 
-        if style_key == "tech_pulse":
-            # 叠加轻柔呼吸律动感 (2 Hz 轻微脉动)
-            pulse = 0.78 + 0.22 * np.sin(2.0 * np.pi * 1.5 * t)
-            chord_wave *= pulse
-            # 极轻柔清脆高频泛音点缀
-            arp_freq = freqs[(chord_idx + 1) % len(freqs)] * 2.0
-            arp_env = np.exp(-3.5 * (t % 0.8))
-            chord_wave += 0.14 * np.sin(2.0 * np.pi * arp_freq * t) * arp_env
+            env = np.ones(seg_len, dtype=np.float32)
+            fade_n = min(int(0.35 * sample_rate), seg_len // 3)
+            if fade_n > 1:
+                ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)
+                env[:fade_n] *= ramp
+                env[-fade_n:] *= ramp[::-1]
 
-        signal[cursor : cursor + seg_len] = chord_wave * env
-        cursor += seg_len
-        chord_idx += 1
+            if style_key == "tech_pulse":
+                pulse = 0.78 + 0.22 * np.sin(2.0 * np.pi * 1.5 * t)
+                chord_wave *= pulse
+                arp_freq = freqs[(chord_idx + 1) % len(freqs)] * 2.0
+                arp_env = np.exp(-3.5 * (t % 0.8))
+                chord_wave += 0.14 * np.sin(2.0 * np.pi * arp_freq * t) * arp_env
 
-    # 全局首尾淡入淡出与低音量压制（峰值约 0.075，绝不盖过人声）
-    g_fade = min(int(1.2 * sample_rate), total_samples // 4)
-    if g_fade > 1:
-        signal[:g_fade] *= np.linspace(0.0, 1.0, g_fade, dtype=np.float32)
-        signal[-g_fade:] *= np.linspace(1.0, 0.0, g_fade, dtype=np.float32)
+            signal[cursor : cursor + seg_len] = chord_wave * env * 0.072
+            cursor += seg_len
+            chord_idx += 1
 
-    pcm = np.clip(signal * 0.075 * 32767.0, -32767, 32767).astype(np.int16)
+        g_fade = min(int(1.2 * sample_rate), total_samples // 4)
+        if g_fade > 1:
+            signal[:g_fade] *= np.linspace(0.0, 1.0, g_fade, dtype=np.float32)
+            signal[-g_fade:] *= np.linspace(1.0, 0.0, g_fade, dtype=np.float32)
+
+    # 叠加清脆柔和的翻页水晶铃音与要点弹出气泡轻音效
+    if enable_sfx:
+        chime_len = int(0.42 * sample_rate)
+        ct = np.arange(chime_len, dtype=np.float32) / sample_rate
+        chime_wave = (
+            0.6 * np.sin(2.0 * np.pi * 587.33 * ct)
+            + 0.4 * np.sin(2.0 * np.pi * 880.00 * ct)
+        ) * np.exp(-8.5 * ct)
+        attack_n = min(int(0.012 * sample_rate), chime_len)
+        if attack_n > 1:
+            chime_wave[:attack_n] *= np.linspace(0.0, 1.0, attack_n, dtype=np.float32)
+
+        for ts in transition_times or []:
+            pos = int(ts * sample_rate)
+            if 0 <= pos < total_samples - 10:
+                end_p = min(total_samples, pos + chime_len)
+                signal[pos:end_p] += chime_wave[: end_p - pos] * 0.095
+
+        pop_len = int(0.11 * sample_rate)
+        pt = np.arange(pop_len, dtype=np.float32) / sample_rate
+        pop_freq = np.linspace(660.0, 990.0, pop_len, dtype=np.float32)
+        pop_wave = np.sin(2.0 * np.pi * np.cumsum(pop_freq) / sample_rate) * np.exp(
+            -26.0 * pt
+        )
+        for ps in pop_times or []:
+            pos = int(ps * sample_rate)
+            if 0 <= pos < total_samples - 10:
+                end_p = min(total_samples, pos + pop_len)
+                signal[pos:end_p] += pop_wave[: end_p - pos] * 0.055
+
+    pcm = np.clip(signal * 32767.0, -32767, 32767).astype(np.int16)
     with wave.open(str(out_wav_path), "w") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)

@@ -23,7 +23,7 @@ from tts_service import (
 # 视觉主题策略配置表
 THEMES: Dict[str, Dict[str, Any]] = {
     "tech_blue": {
-        "label": "🌌 科技深蓝（发布会/理工汇报推荐）",
+        "label": "科技深蓝（发布会 / 理工汇报）",
         "bg_top": (11, 20, 44),
         "bg_bottom": (24, 46, 92),
         "card_bg": (22, 36, 70, 238),
@@ -37,7 +37,7 @@ THEMES: Dict[str, Dict[str, Any]] = {
         "badge_text": (10, 20, 38),
     },
     "cyber_emerald": {
-        "label": "🟢 极光暗夜绿（AI 前沿/硬核极客风）",
+        "label": "极光暗夜绿（AI 前沿 / 极客风）",
         "bg_top": (9, 24, 29),
         "bg_bottom": (16, 48, 54),
         "card_bg": (17, 38, 44, 238),
@@ -51,7 +51,7 @@ THEMES: Dict[str, Dict[str, Any]] = {
         "badge_text": (6, 28, 24),
     },
     "clean_light": {
-        "label": "📘 简约学术白（课程答辩/通用科普）",
+        "label": "简约学术白（课程答辩 / 通用科普）",
         "bg_top": (241, 245, 249),
         "bg_bottom": (221, 231, 245),
         "card_bg": (255, 255, 255, 248),
@@ -65,7 +65,7 @@ THEMES: Dict[str, Dict[str, Any]] = {
         "badge_text": (255, 255, 255),
     },
     "warm_coral": {
-        "label": "🧡 活力暖橙（新媒体/种草短视频）",
+        "label": "活力暖橙（新媒体 / 种草短视频）",
         "bg_top": (255, 247, 237),
         "bg_bottom": (254, 226, 210),
         "card_bg": (255, 255, 255, 246),
@@ -703,6 +703,8 @@ def render_presentation_video(
     speech_rate: str = "+10%",
     bgm_style: str = "tech_pulse",
     dynamic_reveal: bool = True,
+    enable_sfx: bool = True,
+    fps: int = 18,
     progress_callback: Optional[Callable[[float, str], None]] = None,
 ) -> Dict[str, str]:
     """
@@ -735,9 +737,12 @@ def render_presentation_video(
     scene_video_clips = []
     audio_clips_to_close = []
     srt_timeline: List[Dict[str, Any]] = []
+    transition_timestamps: List[float] = []
+    pop_timestamps: List[float] = []
     global_cursor = 0.0
 
     for idx, scene in enumerate(scenes):
+        transition_timestamps.append(global_cursor)
         if progress_callback:
             progress_callback(
                 0.08 + 0.56 * (idx / max(1, total_scenes)),
@@ -757,15 +762,18 @@ def render_presentation_video(
 
         num_bullets = max(1, min(4, len(scene.get("bullets", []))))
         num_segs = max(1, len(sub_segments))
+        prev_bullet = -1
 
         sub_clips = []
         for seg_idx, seg in enumerate(sub_segments):
             if dynamic_reveal:
-                # 随说话句子推进，逐条弹出要点并高亮当前讲解项，同时镜头微微推近
                 cur_b = min(
                     num_bullets - 1,
                     int((seg_idx * num_bullets) / num_segs),
                 )
+                if cur_b > prev_bullet and seg_idx > 0:
+                    pop_timestamps.append(global_cursor)
+                prev_bullet = cur_b
                 zoom_factor = 1.0 + 0.07 * (seg_idx / max(1, num_segs - 1)) if num_segs > 1 else 1.0
                 step_slide = render_base_slide(
                     video_title=video_title,
@@ -823,14 +831,17 @@ def render_presentation_video(
 
     final_video = concatenate_videoclips(scene_video_clips, method="compose")
 
-    # 合成并混入轻柔背景音乐 (Ambient BGM)
-    if bgm_style != "none" and float(final_video.duration or 0) > 1.0:
+    # 合成并混入轻柔背景音乐 (Ambient BGM) 及翻页/弹出轻音效 (SFX)
+    if (bgm_style != "none" or enable_sfx) and float(final_video.duration or 0) > 1.0:
         if progress_callback:
-            progress_callback(0.70, "正在合成轻柔背景配乐并进行人声双轨混音...")
+            progress_callback(0.70, "正在合成环境背景配乐与转场轻音效...")
         bgm_wav = generate_ambient_bgm_wav(
             work_audio_dir / "ambient_bgm.wav",
             duration_sec=float(final_video.duration),
             style_key=bgm_style,
+            enable_sfx=enable_sfx,
+            transition_times=transition_timestamps,
+            pop_times=pop_timestamps,
         )
         if bgm_wav and bgm_wav.exists():
             bgm_clip = AudioFileClip(str(bgm_wav))
@@ -849,7 +860,7 @@ def render_presentation_video(
 
     final_video.write_videofile(
         str(mp4_path),
-        fps=15,
+        fps=max(12, min(30, int(fps))),
         codec="libx264",
         audio_codec="aac",
         preset="ultrafast",

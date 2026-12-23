@@ -28,17 +28,17 @@ SAMPLE_CAMPUS_PRODUCT = """校园智能错题本与学习规划助手
 
 DEMO_TEMPLATES: Dict[str, Dict[str, object]] = {
     "embedded": {
-        "name": "🔧 嵌入式温控系统（附 3 张架构配图）",
+        "name": "示例一：嵌入式温控（带图）",
         "text": SAMPLE_EMBEDDED,
         "with_images": True,
     },
     "ai_agent": {
-        "name": "🤖 AI 智能体前沿科普（4 幕科技风）",
+        "name": "示例二：AI 智能体科普",
         "text": SAMPLE_AI_AGENT,
         "with_images": False,
     },
     "product": {
-        "name": "🚀 校园创新产品路演（3 幕种草风）",
+        "name": "示例三：校园创新产品",
         "text": SAMPLE_CAMPUS_PRODUCT,
         "with_images": False,
     },
